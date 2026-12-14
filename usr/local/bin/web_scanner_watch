@@ -1,0 +1,22 @@
+#!/bin/sh
+# web_scanner_watch - ban web scanners seen in the tipidee logs 
+# using the nftables set tipidee_scanners.
+#
+# Needs in /etc/tipidee.conf (for port 80 and for keep-alive connections):
+#   log start ip request answer answer_size
+# Without "start ip", only the HTTPS service can be attributed (via the
+# s6-tcpserver-access "allow" lines) and only until the connection closes.
+#
+# refuse to start on an awk parse error (the message goes to the watcher log)
+awk -f /usr/local/share/web_scanner_watch.awk /dev/null || { echo "web_scanner_watch: awk program invalid" >&2; exit 1; }
+# tail and awk are linked by a FIFO so this script can stop both on TERM
+FIFO=/run/web_scanner_watch.fifo
+rm -f "$FIFO"; mkfifo -m 600 "$FIFO" || exit 1
+tail -n 0 -F /var/log/httpsd-4/current /var/log/httpd-4/current > "$FIFO" &
+TPID=$!
+awk -f /usr/local/share/web_scanner_watch.awk < "$FIFO" &
+APID=$!
+trap 'kill $TPID $APID 2>/dev/null; rm -f "$FIFO"; exit 0' TERM INT HUP
+wait $APID
+kill $TPID 2>/dev/null
+rm -f "$FIFO"

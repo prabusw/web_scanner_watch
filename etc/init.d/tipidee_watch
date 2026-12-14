@@ -1,0 +1,35 @@
+#!/sbin/openrc-run
+
+name="tipidee_watch"
+description="Watch tipideed logs and ban generic scanner probes in nftables"
+command="/usr/local/bin/web_scanner_watch"
+supervisor=supervise-daemon
+respawn_delay=5
+respawn_max=10
+respawn_period=300
+pidfile="/run/${RC_SVCNAME}.pid"
+error_logger="s6-log n10 s250000 T /var/log/tipidee_watch"
+
+depend() {
+  need net
+  after s6
+}
+
+start_pre() {
+  mkdir -p /var/log/tipidee_watch
+  nft add table inet filter 2>/dev/null || true
+  nft 'add set inet filter tipidee_scanners { type ipv4_addr; flags dynamic,timeout; timeout 1h; }' 2>/dev/null || true
+  nft 'add chain inet filter input { type filter hook input priority 0; policy accept; }' 2>/dev/null || true
+  nft list chain inet filter input 2>/dev/null | grep -q '@tipidee_scanners' || \
+    nft add rule inet filter input ip saddr @tipidee_scanners counter drop
+  nft 'add set inet filter tipidee_allow { type ipv4_addr; flags interval; }' 2>/dev/null || true
+  nft add element inet filter tipidee_allow '{ 127.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 }' 2>/dev/null || true
+  for ip in $WATCH_ALLOW; do nft add element inet filter tipidee_allow "{ $ip }" 2>/dev/null || true; done
+  nft list chain inet filter input 2>/dev/null | grep -q '@tipidee_allow' || \
+    nft insert rule inet filter input ip saddr @tipidee_allow accept
+}
+
+stop_post() {
+  fuser -k -TERM /run/web_scanner_watch.fifo >/dev/null 2>&1 || true
+  rm -f /run/web_scanner_watch.fifo
+}
