@@ -1,0 +1,155 @@
+:PROPERTIES:
+:ID:       302bb650-1a18-443c-b930-09031f2d7abe
+:END:
+#+title: Web scanner watch
+#+date: [2026-12-14 Mon 13:10:47]
+#+filetags: :draft:
+
+This page documents how a small log watcher (=web_scanner_watch=) bans
+scanners with nftables for [[id:e28c9580-4dfc-4449-80e7-1e436bcf57ab][Tipidee]] web server. This watcher has
+replaced fail2ban which used earlier with [[id:c98368fd-7ce2-4366-9e95-9127a4b70d4b][lighttpd]]. 
+
+The Web scanner watch is under version control and available at
+[[https://github.com/prabusw/web_scanner_watch][github]].
+
+*** Why fail2ban was dropped
+ 
+- The four jails (=lighttpd-401=, =lighttpd-scan=, =lighttpd-ssl=,
+  =lighttpd-auth=) read lighttpd's access and error logs, which no
+  longer exist.
+- tipideed's request lines carry no client address; the address is on
+  a separate line that is linked only by process id, and TLS failures
+  carry neither. A fail2ban filter works per line, so a custom watcher
+  was simpler.
+- SSH protection is not affected: the sshd jails were disabled already
+  and =sshguard= is running.
+ 
+*** Components
+ 
+| Item                                     | Purpose                                                                    |
+|------------------------------------------+----------------------------------------------------------------------------|
+| =/usr/local/bin/web_scanner_watch=       | sh wrapper: FIFO, =tail -F= on the logs, starts awk, stops both on TERM    |
+| =/usr/local/share/web_scanner_watch.awk= | the detection program (run with =awk -f=; checked at start by the wrapper) |
+| =/etc/init.d/tipidee_watch=              | OpenRC service; creates nft table, sets, rules; supervise-daemon respawns  |
+| =/etc/conf.d/tipidee_watch=              | =WATCH_ALLOW=: extra addresses or CIDRs never to ban (currently empty)     |
+| =/var/log/tipidee_watch/=                | its own log, written by s6-log with timestamps (10 files of about 250 KB)  |
+| nftables =inet filter=                   | sets =tipidee_scanners= (bans), =tipidee_allow= (never ban), chain =input= |
+
+The watcher reads, with =tail -F=: =/var/log/httpsd-4/current= and
+=/var/log/httpd-4/current=. The =tail= and =awk= are connected through
+a FIFO (=/run/web_scanner_watch.fifo=) so that the shell can stop both
+on TERM.
+ 
+*** Detection and scoring
+ 
+Parameters (top of the awk program): window 600secs, ban at score 3,
+ban ladder 1 hour, then 24 hours, then 7 days, 60secs cooldown after a
+ban.
+
+| Signal                                                               | Score | Condition                       |
+|----------------------------------------------------------------------+-------+---------------------------------|
+| Any request answered 4xx (unknown path or host: 404, malformed: 400) |     1 | tipideed =answer= line          |
+
+
+- Same idea as the old fail2ban jails: only real files are supposed to
+  be requested, so every error answer is a strike. There are no path
+  patterns. Consequence: every file a visitor or crawler may ask for
+  must exist (=robots.txt= and =favicon.ico= are in =html_site=, which
+  is synced with Syncthing).
+- Connection state is kept per =service:pid= from =start ip= until the
+  =exit= line, so every request on a keep-alive connection counts.
+- Never banned: loopback, private ranges, Tailscale CGNAT range,
+  link-local, addresses in =WATCH_ALLOW=, and (second line of defence)
+  anything in the nft set =tipidee_allow=, which has an =accept= rule
+  before the =drop= rule.
+- Log parsing is positional and anchored. The request path is
+  client-controlled, so it is only copied (first 60 bytes) into the log
+  message and never used for a decision.
+ 
+*** Configuration
+
+The OpenRC script =/etc/init.d/tipidee_watch= created and added to
+default service level.
+
+#+BEGIN_SRC sh
+  doas sh -n /usr/local/bin/web_scanner_watch && echo syntax-ok
+  awk -f /usr/local/share/web_scanner_watch.awk /dev/null && echo awk-ok
+  echo 'WATCH_ALLOW="<your-home-ip> 192.168.1.0/24"' | doas tee /etc/conf.d/tipidee_watch
+  doas rc-update add tipidee_watch default
+  doas rc-service tipidee_watch start
+#+END_SRC
+ 
+ 
+#+BEGIN_SRC sh
+  #!/sbin/openrc-run
+
+  name="tipidee_watch"
+  description="Watch tipideed and sogogi logs and ban generic scanner probes in nftables"
+  command="/usr/local/bin/web_scanner_watch"
+  supervisor=supervise-daemon
+  respawn_delay=5
+  respawn_max=10
+  respawn_period=300
+  pidfile="/run/${RC_SVCNAME}.pid"
+  error_logger="s6-log n10 s250000 T /var/log/tipidee_watch"
+
+  depend() {
+    need net
+    after s6
+  }
+
+  start_pre() {
+    mkdir -p /var/log/tipidee_watch
+    nft add table inet filter 2>/dev/null || true
+    nft 'add set inet filter tipidee_scanners { type ipv4_addr; flags dynamic,timeout; timeout 1h; }' 2>/dev/null || true
+    nft 'add chain inet filter input { type filter hook input priority 0; policy accept; }' 2>/dev/null || true
+    nft list chain inet filter input 2>/dev/null | grep -q '@tipidee_scanners' || \
+      nft add rule inet filter input ip saddr @tipidee_scanners counter drop
+    nft 'add set inet filter tipidee_allow { type ipv4_addr; flags interval; }' 2>/dev/null || true
+    nft add element inet filter tipidee_allow '{ 127.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 }' 2>/dev/null || true
+    for ip in $WATCH_ALLOW; do nft add element inet filter tipidee_allow "{ $ip }" 2>/dev/null || true; done
+    nft list chain inet filter input 2>/dev/null | grep -q '@tipidee_allow' || \
+      nft insert rule inet filter input ip saddr @tipidee_allow accept
+  }
+
+  stop_post() {
+    fuser -k -TERM /run/web_scanner_watch.fifo >/dev/null 2>&1 || true
+    rm -f /run/web_scanner_watch.fifo
+  }
+#+END_SRC
+ 
+The wrapper runs the awk program once on empty input before
+starting. A parse error ends in =web_scanner_watch: awk program
+invalid= in the watcher log, and =rc-service ... restart= still
+reports =[ ok ]=.
+
+*** Verification
+ 
+#+BEGIN_SRC sh
+  ps -o pid,ppid,args | grep -E 'web_scanner|tail -n 0 -F|s6-log n10' | grep -v grep   # sh, tail, s6-log
+  pgrep -x awk | wc -l                                                                 # 1
+  ls -l /run/web_scanner_watch.fifo
+  doas nft list table inet filter       # tipidee_allow set; accept rule above the drop rule
+   
+  doas rc-service tipidee_watch stop
+  ps -o pid,args | grep -E 'web_scanner|tail -n 0 -F|awk' | grep -v grep               # nothing
+  ls /run/web_scanner_watch.fifo                                                       # No such file
+#+END_SRC
+ 
+*** Known limitations of web_scanner_watch
+ 
+No known blocking problem. The watcher fails open: if it stops,
+nothing is banned, which is the situation before it existed. The
+points below are things to revisit, roughly by importance.
+ 
+| Item                                      | Impact                                                                                                | Possible improvement                                                                                       |
+|-------------------------------------------+-------------------------------------------------------------------------------------------------------+------------------------------------------------------------------------------------------------------------|
+| No visibility of sogogi login failures    | brute-force guessing against :8443 or Funnel cannot be banned                                         | strong password; nft connection-rate limit on 8443 (untested); optional logging gate in front of the relay |
+| Funnel visitors appear as 127.0.0.1       | scanners arriving through Funnel are never banned                                                     | none cheap; accept, or restrict Funnel routes                                                              |
+| Tied to the tipideed log format           | an upgrade that changes the line format silently disables detection                                   | run the 404 check after every apk upgrade                                                                  |
+| nft state is volatile                     | bans vanish at reboot; another tool that flushes the ruleset removes sets and rules                   | recreate on a timer or when an add fails                                                                   |
+| Shared addresses (mobile carriers, CGNAT) | a ban can also block innocent users behind the same address                                           | keep =WATCH_ALLOW= current; watch the log for the first weeks                                              |
+| Any 4xx is a strike                       | a broken link or a missing =robots.txt=/=favicon.ico= counts against real visitors (3 in 10 min bans) | keep those files in place; watch the log in the first weeks                                                |
+| TLS-only scanners are not banned          | handshake failures are only logged, never counted                                                     | the connection caps limit floods                                                                           |
+| Broken edits in awk require checks        | Service restart show OK even with broken edits                                                        | Run the verification steps after every edit                                                                |
+
